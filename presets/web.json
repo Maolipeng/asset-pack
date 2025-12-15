@@ -1,0 +1,36 @@
+{
+    "schemaVersion": 1,
+    "id": "web",
+    "name": "Web/H5 通用",
+    "description": "最大边 1600，照片<=320KB（可切 webp）",
+    "defaults": {
+        "maxWidth": 1600,
+        "maxHeight": 1600,
+        "parallel": 4,
+        "stripMeta": true,
+        "convertHeic": true
+    },
+    "photo": {
+        "format": "jpg",
+        "targetKB": 320,
+        "quality": {
+            "min": 45,
+            "max": 85,
+            "tries": 7
+        }
+    },
+    "png": {
+        "policy": "keep",
+        "colorThreshold": 256,
+        "maxKB": null,
+        "fallbackFormat": "webp"
+    },
+    "report": {
+        "formats": [
+            "csv",
+            "json",
+            "html"
+        ],
+        "name": "report"
+    }
+}

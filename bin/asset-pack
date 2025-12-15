@@ -1,0 +1,748 @@
+#!/bin/bash
+set -euo pipefail
+
+VERSION="0.2.0"
+
+# ------------------ paths ------------------
+# resolve tool root (repo install or copied bin)
+SELF="$0"
+# resolve one-level symlink (works on macOS Bash 3.2)
+if command -v readlink >/dev/null 2>&1; then
+  L="$(readlink "$SELF" 2>/dev/null || true)"
+  if [ -n "${L:-}" ]; then
+    case "$L" in
+      /*) SELF="$L" ;;
+      *) SELF="$(cd "$(dirname "$SELF")" && pwd)/$L" ;;
+    esac
+  fi
+fi
+BIN_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+ROOT_DIR="$(cd "$BIN_DIR/.." && pwd)"
+
+USER_HOME="${HOME:-/tmp}"
+USER_DIR="$USER_HOME/.asset-pack"
+USER_PRESETS_DIR="$USER_DIR/presets"
+USER_CONFIG_DEFAULT="$USER_HOME/.assetpackrc"
+
+PROJECT_CONFIG_DEFAULT=".assetpackrc"
+
+# Prefer installed resources in <prefix>/share/asset-pack, fallback to repo layout.
+ASSET_SHARE_DIR="$ROOT_DIR/share/asset-pack"
+if [ -d "$ASSET_SHARE_DIR/presets" ] && [ -d "$ASSET_SHARE_DIR/templates" ]; then
+  BUILTIN_PRESETS_DIR="$ASSET_SHARE_DIR/presets"
+  TEMPLATES_DIR="$ASSET_SHARE_DIR/templates"
+else
+  BUILTIN_PRESETS_DIR="$ROOT_DIR/presets"
+  TEMPLATES_DIR="$ROOT_DIR/templates"
+fi
+
+mkdir -p "$USER_PRESETS_DIR" 2>/dev/null || true
+
+# ------------------ utils ------------------
+die(){ echo "❌ $*" >&2; exit 1; }
+warn(){ echo "⚠️  $*" >&2; }
+info(){ echo "ℹ️  $*" >&2; }
+
+has_cmd(){ command -v "$1" >/dev/null 2>&1; }
+
+print_version(){ echo "asset-pack v$VERSION"; }
+
+usage(){
+  cat <<EOF
+asset-pack v$VERSION
+
+Usage:
+  asset-pack [pack] [options]
+  asset-pack preset <list|show|validate> [args]
+  asset-pack config <init|show> [args]
+  asset-pack doctor
+  asset-pack report <open> [args]
+
+Common:
+  -h, --help       Show help
+  -v, --version    Print version
+
+pack options:
+  --in DIR                 Input dir (default ./in)
+  --out DIR                Output dir (default ./out)
+  --preset NAME|PATH       Preset id or preset json path
+  --config PATH            Config file path (default: .assetpackrc if exists else ~/.assetpackrc)
+  --no-config              Ignore config file
+  --max N                  Max width/height (keep aspect)
+  --maxw W, --maxh H        Max width / max height
+  --kb N                   Photo target size in KB
+  --format jpg|webp|avif    Photo output format
+  --parallel N             Parallel workers (default 4)
+  --strict                 Over-limit -> exit 1
+  --report none|csv|json|html|all  (default all)
+  --open-report            Open report.html after pack (macOS)
+  --dry-run                Print plan only
+
+preset:
+  asset-pack preset list
+  asset-pack preset show <id>
+  asset-pack preset validate <path.json>
+
+config:
+  asset-pack config init        # create .assetpackrc in current dir
+  asset-pack config show        # show merged config (preset + config + cli)
+
+doctor:
+  asset-pack doctor
+
+report:
+  asset-pack report open [--out DIR]
+
+EOF
+}
+
+# ------------------ minimal JSON helpers ------------------
+# NOTE: We keep parsing minimal & robust without jq.
+# Presets/Config are constrained JSON (no nested arrays except formats list).
+json_get_string(){
+  # $1 file, $2 key path like "photo.format" or "defaults.maxWidth"
+  # simple grep-based; requires keys appear on their own line: "key": value
+  f="$1"; key="$2"
+  # convert a.b.c to last key "c" (we search fully, but tolerate)
+  last="${key##*.}"
+  # match: "last": "..."
+  sed -n "s/^[[:space:]]*\"$last\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\"[[:space:]]*,\{0,1\}[[:space:]]*$/\\1/p" "$f" | head -n 1
+}
+json_get_number(){
+  f="$1"; key="$2"; last="${key##*.}"
+  sed -n "s/^[[:space:]]*\"$last\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\)[[:space:]]*,\{0,1\}[[:space:]]*$/\\1/p" "$f" | head -n 1
+}
+json_get_bool(){
+  f="$1"; key="$2"; last="${key##*.}"
+  sed -n "s/^[[:space:]]*\"$last\"[[:space:]]*:[[:space:]]*\\(true\\|false\\)[[:space:]]*,\{0,1\}[[:space:]]*$/\\1/p" "$f" | head -n 1
+}
+
+# ------------------ preset resolution ------------------
+# search order:
+# 1) if --preset is a file path -> use it
+# 2) project local: ./.asset-pack/presets/<id>.json
+# 3) user: ~/.asset-pack/presets/<id>.json
+# 4) builtin: <root>/presets/<id>.json
+preset_path_from_id(){
+  id="$1"
+  [ -f "./.asset-pack/presets/$id.json" ] && { echo "./.asset-pack/presets/$id.json"; return; }
+  [ -f "$USER_PRESETS_DIR/$id.json" ] && { echo "$USER_PRESETS_DIR/$id.json"; return; }
+  [ -f "$BUILTIN_PRESETS_DIR/$id.json" ] && { echo "$BUILTIN_PRESETS_DIR/$id.json"; return; }
+  echo ""
+}
+
+resolve_preset(){
+  p="$1"
+  if [ -z "${p:-}" ]; then echo ""; return; fi
+  if [ -f "$p" ]; then echo "$p"; return; fi
+  pp="$(preset_path_from_id "$p")"
+  [ -n "$pp" ] && echo "$pp" || echo ""
+}
+
+# ------------------ config resolution ------------------
+resolve_config(){
+  # prefer explicit, else project .assetpackrc if exists, else ~/.assetpackrc if exists, else none
+  explicit="$1"
+  if [ -n "${explicit:-}" ]; then
+    [ -f "$explicit" ] || die "Config not found: $explicit"
+    echo "$explicit"; return
+  fi
+  [ -f "$PROJECT_CONFIG_DEFAULT" ] && { echo "$PROJECT_CONFIG_DEFAULT"; return; }
+  [ -f "$USER_CONFIG_DEFAULT" ] && { echo "$USER_CONFIG_DEFAULT"; return; }
+  echo ""
+}
+
+# ------------------ defaults (tool) ------------------
+# (will be overridden by preset/config/cli)
+PACK_IN="./in"
+PACK_OUT="./out"
+PACK_PRESET=""
+PACK_CONFIG=""
+PACK_NO_CONFIG=0
+PACK_MAX_W=1600
+PACK_MAX_H=1600
+PACK_PHOTO_KB=320
+PACK_PHOTO_FORMAT="jpg"
+PACK_QMIN=45
+PACK_QMAX=85
+PACK_TRIES=7
+PACK_STRIP=1
+PACK_HEIC=1
+PACK_PNG_POLICY="keep"       # keep|auto|force-webp
+PACK_PNG_COLORS=256
+PACK_PNG_MAX_KB=""           # optional
+PACK_PARALLEL=4
+PACK_STRICT=0
+PACK_REPORT="all"            # none|csv|json|html|all
+PACK_OPEN_REPORT=0
+PACK_DRY_RUN=0
+
+# ------------------ load preset into current variables ------------------
+apply_preset_file(){
+  pf="$1"
+  [ -f "$pf" ] || return 0
+  # defaults
+  n="$(json_get_number "$pf" "defaults.maxWidth")"; [ -n "$n" ] && PACK_MAX_W="$n"
+  n="$(json_get_number "$pf" "defaults.maxHeight")"; [ -n "$n" ] && PACK_MAX_H="$n"
+  n="$(json_get_number "$pf" "defaults.parallel")"; [ -n "$n" ] && PACK_PARALLEL="$n"
+  b="$(json_get_bool "$pf" "defaults.stripMeta")"; [ -n "$b" ] && [ "$b" = "true" ] && PACK_STRIP=1 || PACK_STRIP=0
+  b="$(json_get_bool "$pf" "defaults.convertHeic")"; [ -n "$b" ] && [ "$b" = "true" ] && PACK_HEIC=1 || PACK_HEIC=0
+
+  # photo
+  s="$(json_get_string "$pf" "photo.format")"; [ -n "$s" ] && PACK_PHOTO_FORMAT="$s"
+  n="$(json_get_number "$pf" "photo.targetKB")"; [ -n "$n" ] && PACK_PHOTO_KB="$n"
+  n="$(json_get_number "$pf" "quality.min")"; [ -n "$n" ] && PACK_QMIN="$n"
+  n="$(json_get_number "$pf" "quality.max")"; [ -n "$n" ] && PACK_QMAX="$n"
+  n="$(json_get_number "$pf" "quality.tries")"; [ -n "$n" ] && PACK_TRIES="$n"
+
+  # png
+  s="$(json_get_string "$pf" "png.policy")"; [ -n "$s" ] && PACK_PNG_POLICY="$s"
+  n="$(json_get_number "$pf" "png.colorThreshold")"; [ -n "$n" ] && PACK_PNG_COLORS="$n"
+  n="$(json_get_number "$pf" "png.maxKB")"; [ -n "$n" ] && PACK_PNG_MAX_KB="$n"
+
+  # report
+  s="$(json_get_string "$pf" "report.name")"; [ -n "$s" ] && REPORT_BASE="$s"
+}
+
+# ------------------ load config (project/user) into current variables ------------------
+# config fields mirror preset, but can also specify "preset"
+apply_config_file(){
+  cf="$1"
+  [ -f "$cf" ] || return 0
+  s="$(json_get_string "$cf" "preset")"
+  [ -n "$s" ] && PACK_PRESET="$s"
+
+  n="$(json_get_number "$cf" "maxWidth")"; [ -n "$n" ] && PACK_MAX_W="$n"
+  n="$(json_get_number "$cf" "maxHeight")"; [ -n "$n" ] && PACK_MAX_H="$n"
+  n="$(json_get_number "$cf" "parallel")"; [ -n "$n" ] && PACK_PARALLEL="$n"
+
+  s="$(json_get_string "$cf" "photo.format")"; [ -n "$s" ] && PACK_PHOTO_FORMAT="$s"
+  n="$(json_get_number "$cf" "photo.targetKB")"; [ -n "$n" ] && PACK_PHOTO_KB="$n"
+
+  s="$(json_get_string "$cf" "png.policy")"; [ -n "$s" ] && PACK_PNG_POLICY="$s"
+  n="$(json_get_number "$cf" "png.colorThreshold")"; [ -n "$n" ] && PACK_PNG_COLORS="$n"
+  n="$(json_get_number "$cf" "png.maxKB")"; [ -n "$n" ] && PACK_PNG_MAX_KB="$n"
+
+  b="$(json_get_bool "$cf" "stripMeta")"; [ -n "$b" ] && [ "$b" = "true" ] && PACK_STRIP=1 || true
+  b="$(json_get_bool "$cf" "convertHeic")"; [ -n "$b" ] && [ "$b" = "true" ] && PACK_HEIC=1 || true
+
+  b="$(json_get_bool "$cf" "strict")"; [ -n "$b" ] && [ "$b" = "true" ] && PACK_STRICT=1 || true
+  s="$(json_get_string "$cf" "report")"; [ -n "$s" ] && PACK_REPORT="$s"
+}
+
+# ------------------ doctor ------------------
+cmd_doctor(){
+  print_version
+  echo "OS: $(uname -s) $(uname -r)"
+  echo "Bash: $BASH_VERSION"
+  if has_cmd magick; then
+    v="$(magick -version 2>/dev/null | head -n 1 || true)"
+    echo "ImageMagick: ${v:-ok}"
+  else
+    echo "ImageMagick: MISSING (install: brew install imagemagick)"
+  fi
+
+  # check xargs -P
+  if echo test | xargs -P 2 echo >/dev/null 2>&1; then
+    echo "xargs -P: ok"
+  else
+    echo "xargs -P: not supported; parallel will fallback to 1"
+  fi
+
+  mkdir -p "$USER_PRESETS_DIR" 2>/dev/null || true
+  echo "User presets: $USER_PRESETS_DIR"
+  echo "Builtin presets: $BUILTIN_PRESETS_DIR"
+  echo "Templates: $TEMPLATES_DIR"
+  echo "Done."
+}
+
+# ------------------ preset commands ------------------
+cmd_preset_list(){
+  echo "Builtin presets:"
+  ls "$BUILTIN_PRESETS_DIR"/*.json 2>/dev/null | sed 's#.*/##;s/\.json$//' || echo "(none)"
+  echo
+  echo "User presets:"
+  ls "$USER_PRESETS_DIR"/*.json 2>/dev/null | sed 's#.*/##;s/\.json$//' || echo "(none)"
+  echo
+  echo "Project presets:"
+  ls "./.asset-pack/presets"/*.json 2>/dev/null | sed 's#.*/##;s/\.json$//' || echo "(none)"
+}
+
+cmd_preset_show(){
+  id="$1"
+  [ -n "${id:-}" ] || die "preset show <id>"
+  pf="$(resolve_preset "$id")"
+  [ -n "$pf" ] || die "Preset not found: $id"
+  echo "$pf"
+  echo "----"
+  cat "$pf"
+}
+
+cmd_preset_validate(){
+  f="$1"
+  [ -f "$f" ] || die "preset validate <path.json>"
+  # minimal checks
+  sv="$(json_get_number "$f" "schemaVersion")"
+  [ -n "$sv" ] || die "schemaVersion missing"
+  pid="$(json_get_string "$f" "id")"
+  [ -n "$pid" ] || die "id missing"
+  fmt="$(json_get_string "$f" "photo.format")"
+  case "$fmt" in jpg|jpeg|webp|avif) ;; *) die "photo.format invalid: $fmt" ;; esac
+  kb="$(json_get_number "$f" "photo.targetKB")"
+  [ -n "$kb" ] || die "photo.targetKB missing"
+  echo "✅ preset ok: schemaVersion=$sv id=$pid format=$fmt targetKB=$kb"
+}
+
+# ------------------ config commands ------------------
+cmd_config_init(){
+  out="${1:-$PROJECT_CONFIG_DEFAULT}"
+  [ -f "$TEMPLATES_DIR/config.assetpackrc.json" ] || die "Missing template: templates/config.assetpackrc.json"
+  [ -f "$out" ] && die "Config already exists: $out"
+  cp "$TEMPLATES_DIR/config.assetpackrc.json" "$out"
+  echo "✅ created: $out"
+}
+
+cmd_config_show(){
+  # just show resolved config + preset + defaults (human readable)
+  cfg="$(resolve_config "")"
+  echo "Resolved config: ${cfg:-none}"
+  [ -n "$cfg" ] && echo "----" && cat "$cfg" && echo "----"
+  echo "Hint: asset-pack pack --help"
+}
+
+# ------------------ report commands ------------------
+cmd_report_open(){
+  out="./out"
+  # parse --out
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --out) out="$2"; shift 2;;
+      *) shift 1;;
+    esac
+  done
+  f="$out/report.html"
+  [ -f "$f" ] || die "report.html not found in: $out"
+  if [ "$(uname -s)" = "Darwin" ] && has_cmd open; then
+    open "$f"
+    echo "✅ opened: $f"
+  else
+    echo "Open manually: $f"
+  fi
+}
+
+# ------------------ pack implementation (uses your existing logic) ------------------
+# NOTE: This is the "engine" section. It's your existing pack logic adapted to new config/preset pipeline.
+
+pack_engine(){
+  command -v magick >/dev/null 2>&1 || die "ImageMagick not found. Install: brew install imagemagick"
+
+  IN_DIR="$PACK_IN"
+  OUT_DIR="$PACK_OUT"
+  MAX_W="$PACK_MAX_W"
+  MAX_H="$PACK_MAX_H"
+  TARGET_KB_PHOTO="$PACK_PHOTO_KB"
+  OUT_PHOTO_FORMAT="$PACK_PHOTO_FORMAT"
+  Q_MIN="$PACK_QMIN"
+  Q_MAX="$PACK_QMAX"
+  TRIES="$PACK_TRIES"
+  STRIP_META="$PACK_STRIP"
+  CONVERT_HEIC="$PACK_HEIC"
+  PNG_POLICY="$PACK_PNG_POLICY"              # keep|auto|force-webp
+  PNG_COLOR_THRESHOLD="$PACK_PNG_COLORS"
+  PNG_MAX_KB="${PACK_PNG_MAX_KB:-}"          # optional (reserved)
+  PARALLEL="$PACK_PARALLEL"
+  STRICT="$PACK_STRICT"
+  REPORT_MODE="$PACK_REPORT"
+
+  mkdir -p "$OUT_DIR"
+
+  REPORT_CSV="$OUT_DIR/report.csv"
+  REPORT_JSON="$OUT_DIR/report.json"
+  REPORT_HTML="$OUT_DIR/report.html"
+
+  ts="$(date -Iseconds 2>/dev/null || date)"
+
+  # temp dir for parallel workers
+  TMP_DIR="$OUT_DIR/.assetpack_tmp_$$"
+  mkdir -p "$TMP_DIR"
+
+  # --- utils ---
+  kb(){ du -k "$1" 2>/dev/null | awk '{print $1}'; }
+  csv_escape(){ echo "$1" | sed 's/"/""/g'; }
+
+  is_png_screenshot(){
+    f="$1"
+    channels="$(magick identify -format "%[channels]" "$f" 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+    case "$channels" in *alpha*) echo 1; return ;; esac
+    colors="$(magick "$f" -format "%k" info: 2>/dev/null || echo 999999)"
+    case "$colors" in ''|*[!0-9]*) echo 0; return ;; esac
+    [ "$colors" -le "$PNG_COLOR_THRESHOLD" ] && echo 1 || echo 0
+  }
+
+  # returns best_q|unused
+  binary_quality_to_target(){
+    src="$1"; tmp="$2"; target_kb="$3"; low="$4"; high="$5"; tries="$6"; fmt="$7"
+    best_q="$high"
+    i=0
+    while [ "$i" -lt "$tries" ]; do
+      q=$(( (low + high) / 2 ))
+      [ "$PACK_DRY_RUN" = "1" ] && { echo "${best_q}|0"; return; }
+
+      if [ "$fmt" = "jpg" ] || [ "$fmt" = "jpeg" ]; then
+        magick "$src" -auto-orient -resize "${MAX_W}x${MAX_H}>" \
+          $( [ "$STRIP_META" = "1" ] && echo "-strip" ) \
+          -sampling-factor "4:2:0" \
+          -quality "$q" "$tmp"
+      else
+        magick "$src" -auto-orient -resize "${MAX_W}x${MAX_H}>" \
+          $( [ "$STRIP_META" = "1" ] && echo "-strip" ) \
+          -quality "$q" "$tmp"
+      fi
+
+      size_kb="$(kb "$tmp")"
+      if [ "$size_kb" -le "$target_kb" ]; then
+        best_q="$q"; high=$((q - 1))
+      else
+        low=$((q + 1))
+      fi
+      i=$((i + 1))
+    done
+    echo "${best_q}|0"
+  }
+
+  # Each worker writes to its own files:
+  #   $TMP_DIR/report.<pid>.csv
+  #   $TMP_DIR/items.<pid>.jsonl
+  process_one(){
+    src="$1"
+
+    pid="$$"
+    csvf="$TMP_DIR/report.$pid.csv"
+    jsonlf="$TMP_DIR/items.$pid.jsonl"
+
+    rel="${src#"$IN_DIR"/}"
+    rel_dir="$(dirname "$rel")"
+    base="$(basename "$rel")"
+    ext="${base##*.}"
+    name="${base%.*}"
+    ext_lc="$(echo "$ext" | tr '[:upper:]' '[:lower:]')"
+
+    mkdir -p "$OUT_DIR/$rel_dir"
+
+    origin_kb="$(kb "$src")"
+    type="unknown"; format="keep"; quality="null"; status="ok"; over="false"
+    out="$OUT_DIR/$rel_dir/$base"
+
+    # classify
+    if [ "$CONVERT_HEIC" = "1" ] && { [ "$ext_lc" = "heic" ] || [ "$ext_lc" = "heif" ]; }; then
+      type="photo"; format="$OUT_PHOTO_FORMAT"; out="$OUT_DIR/$rel_dir/$name.$format"
+    elif [ "$ext_lc" = "png" ]; then
+      if [ "$PNG_POLICY" = "keep" ] || { [ "$PNG_POLICY" = "auto" ] && [ "$(is_png_screenshot "$src")" = "1" ]; }; then
+        type="png_screenshot"; format="png"; out="$OUT_DIR/$rel_dir/$base"
+        if [ "$PACK_DRY_RUN" != "1" ]; then
+          magick "$src" -auto-orient -resize "${MAX_W}x${MAX_H}>" \
+            $( [ "$STRIP_META" = "1" ] && echo "-strip" ) \
+            -define png:compression-level=9 -define png:compression-filter=5 "$out"
+        fi
+      else
+        # auto (not screenshot) or force-webp => treat as photo
+        type="photo"
+        if [ "$PNG_POLICY" = "force-webp" ]; then
+          format="webp"; out="$OUT_DIR/$rel_dir/$name.webp"
+        else
+          format="$OUT_PHOTO_FORMAT"; out="$OUT_DIR/$rel_dir/$name.$format"
+        fi
+      fi
+    else
+      type="photo"; format="$OUT_PHOTO_FORMAT"; out="$OUT_DIR/$rel_dir/$name.$format"
+    fi
+
+    # photo pipeline (target KB)
+    if [ "$type" = "photo" ]; then
+      tmp="$out.__tmp__.$format"
+      res="$(binary_quality_to_target "$src" "$tmp" "$TARGET_KB_PHOTO" "$Q_MIN" "$Q_MAX" "$TRIES" "$format")"
+      best_q="${res%%|*}"
+      quality="$best_q"
+
+      if [ "$PACK_DRY_RUN" != "1" ]; then
+        if [ "$format" = "jpg" ] || [ "$format" = "jpeg" ]; then
+          magick "$src" -auto-orient -resize "${MAX_W}x${MAX_H}>" \
+            $( [ "$STRIP_META" = "1" ] && echo "-strip" ) \
+            -sampling-factor "4:2:0" \
+            -quality "$best_q" "$out"
+        else
+          magick "$src" -auto-orient -resize "${MAX_W}x${MAX_H}>" \
+            $( [ "$STRIP_META" = "1" ] && echo "-strip" ) \
+            -quality "$best_q" "$out"
+        fi
+        rm -f "$tmp" 2>/dev/null || true
+      fi
+    fi
+
+    output_kb=0
+    if [ "$PACK_DRY_RUN" != "1" ]; then
+      output_kb="$(kb "$out")"
+      if [ "$type" = "photo" ] && [ "$output_kb" -gt "$TARGET_KB_PHOTO" ]; then
+        over="true"
+        status="warn"
+      fi
+    fi
+
+    saved_pct="0"
+    if [ "$origin_kb" -gt 0 ] && [ "$output_kb" -gt 0 ]; then
+      saved_pct="$(awk "BEGIN{printf \"%.1f\", (1 - $output_kb/$origin_kb)*100}")"
+    fi
+
+    # outputFile should be relative to out dir
+    of="${out#"$OUT_DIR/"}"
+
+    # write per-worker files (no header here)
+    if [ "$REPORT_MODE" = "all" ] || [ "$REPORT_MODE" = "csv" ]; then
+      esc="$(csv_escape "$rel")"
+      echo "\"$esc\",$type,$origin_kb,$output_kb,$saved_pct,$format,${quality:-null},$status,$over" >> "$csvf"
+    fi
+
+    if [ "$REPORT_MODE" = "all" ] || [ "$REPORT_MODE" = "json" ] || [ "$REPORT_MODE" = "html" ]; then
+      printf '%s\n' \
+        "{\"relPath\":\"$(csv_escape "$rel")\",\"type\":\"$type\",\"originKB\":$origin_kb,\"outputKB\":$output_kb,\"savedPct\":$saved_pct,\"format\":\"$format\",\"quality\":$quality,\"status\":\"$status\",\"overLimit\":$over,\"outputFile\":\"$of\",\"notes\":[]}" \
+        >> "$jsonlf"
+    fi
+
+    echo "✔ $rel"
+  }
+
+  export IN_DIR OUT_DIR MAX_W MAX_H TARGET_KB_PHOTO OUT_PHOTO_FORMAT Q_MIN Q_MAX TRIES STRIP_META CONVERT_HEIC \
+    PNG_POLICY PNG_COLOR_THRESHOLD PNG_MAX_KB PACK_DRY_RUN REPORT_MODE TMP_DIR
+  export -f kb csv_escape is_png_screenshot binary_quality_to_target process_one
+
+  echo "asset-pack pack"
+  echo "in: $IN_DIR"
+  echo "out: $OUT_DIR"
+  echo "preset: ${PACK_PRESET:-none}"
+  echo "max: ${MAX_W}x${MAX_H}"
+  echo "photo: <=${TARGET_KB_PHOTO}KB fmt=$OUT_PHOTO_FORMAT"
+  echo "png: policy=$PNG_POLICY colors=$PNG_COLOR_THRESHOLD"
+  echo "parallel: $PARALLEL"
+  echo "report: $REPORT_MODE"
+  echo "----------------------------------"
+
+  # run parallel (report correctness ensured by per-worker temp files)
+  find "$IN_DIR" -type f \( \
+    -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.png" -o -iname "*.webp" -o -iname "*.heic" -o -iname "*.heif" -o -iname "*.tif" -o -iname "*.tiff" \
+  \) -print0 | xargs -0 -I{} -P "$PARALLEL" bash -lc 'process_one "$1"' _ {}
+
+  # merge CSV
+  if [ "$REPORT_MODE" = "all" ] || [ "$REPORT_MODE" = "csv" ]; then
+    echo "file,type,origin_kb,output_kb,saved_pct,format,quality,status,overLimit" > "$REPORT_CSV"
+    cat "$TMP_DIR"/report.*.csv 2>/dev/null >> "$REPORT_CSV" || true
+  fi
+
+  # merge JSON items
+  items="[]"
+  if [ "$REPORT_MODE" = "all" ] || [ "$REPORT_MODE" = "json" ] || [ "$REPORT_MODE" = "html" ]; then
+    if ls "$TMP_DIR"/items.*.jsonl >/dev/null 2>&1; then
+      items="$(cat "$TMP_DIR"/items.*.jsonl | awk 'BEGIN{print "["} {if(NR>1)print ","; print} END{print "]"}')"
+    fi
+  fi
+
+  # compute summary (from merged CSV when possible, else from jsonl count)
+  COUNT=0
+  ORIGIN_SUM=0
+  OUT_SUM=0
+  OVER_LIMIT=0
+  WARNINGS=0
+
+  if [ -f "$REPORT_CSV" ]; then
+    # Skip header; assumes no commas in relPath (most safe for asset paths)
+    read_summary="$(tail -n +2 "$REPORT_CSV" 2>/dev/null | awk -F',' '
+      BEGIN{c=0; o=0; out=0; over=0;}
+      {
+        c++;
+        # origin_kb is field 3, output_kb is field 4, overLimit field 9
+        o += $3;
+        out += $4;
+        if ($9 ~ /true/) over++;
+      }
+      END{printf "%d %d %d %d\n", c, o, out, over;}
+    ')"
+    COUNT="$(echo "$read_summary" | awk '{print $1}')"
+    ORIGIN_SUM="$(echo "$read_summary" | awk '{print $2}')"
+    OUT_SUM="$(echo "$read_summary" | awk '{print $3}')"
+    OVER_LIMIT="$(echo "$read_summary" | awk '{print $4}')"
+  else
+    # fallback by counting jsonl
+    if ls "$TMP_DIR"/items.*.jsonl >/dev/null 2>&1; then
+      COUNT="$(cat "$TMP_DIR"/items.*.jsonl | wc -l | tr -d ' ')"
+    fi
+  fi
+
+  saved_kb=$((ORIGIN_SUM-OUT_SUM))
+  saved_pct="0"
+  [ "$ORIGIN_SUM" -gt 0 ] && saved_pct="$(awk "BEGIN{printf \"%.1f\", ($saved_kb/$ORIGIN_SUM)*100}")"
+
+  # write report.json
+  if [ "$REPORT_MODE" = "all" ] || [ "$REPORT_MODE" = "json" ] || [ "$REPORT_MODE" = "html" ]; then
+    cat > "$REPORT_JSON" <<EOF
+{
+  "meta": {
+    "tool": "asset-pack",
+    "version": "$VERSION",
+    "timestamp": "$ts",
+    "preset": "${PACK_PRESET:-}",
+    "inputDir": "$PACK_IN",
+    "outputDir": "$PACK_OUT",
+    "options": {
+      "maxWidth": $MAX_W,
+      "maxHeight": $MAX_H,
+      "photoTargetKB": $TARGET_KB_PHOTO,
+      "photoFormat": "$OUT_PHOTO_FORMAT",
+      "pngPolicy": "$PNG_POLICY",
+      "parallel": $PARALLEL,
+      "strict": $( [ "$STRICT" = "1" ] && echo "true" || echo "false" )
+    }
+  },
+  "summary": {
+    "files": $COUNT,
+    "originKB": $ORIGIN_SUM,
+    "outputKB": $OUT_SUM,
+    "savedKB": $saved_kb,
+    "savedPct": $saved_pct,
+    "overLimit": $OVER_LIMIT,
+    "warnings": $WARNINGS
+  },
+  "items": $items
+}
+EOF
+  fi
+
+  # write report.html
+  if [ "$REPORT_MODE" = "all" ] || [ "$REPORT_MODE" = "html" ]; then
+    [ -f "$TEMPLATES_DIR/report.html" ] || die "Missing template: templates/report.html"
+    cp "$TEMPLATES_DIR/report.html" "$REPORT_HTML"
+  fi
+
+  # cleanup temp
+  rm -rf "$TMP_DIR" 2>/dev/null || true
+
+  echo "----------------------------------"
+  echo "done: $OUT_DIR"
+  [ -f "$REPORT_CSV" ] && echo "csv:  $REPORT_CSV"
+  [ -f "$REPORT_JSON" ] && echo "json: $REPORT_JSON"
+  [ -f "$REPORT_HTML" ] && echo "html: $REPORT_HTML"
+
+  if [ "$PACK_OPEN_REPORT" = "1" ] && [ -f "$REPORT_HTML" ] && [ "$(uname -s)" = "Darwin" ] && has_cmd open; then
+    open "$REPORT_HTML"
+  fi
+
+  # strict gate
+  if [ "$STRICT" = "1" ] && [ "$OVER_LIMIT" -gt 0 ]; then
+    die "strict mode failed: $OVER_LIMIT over-limit files"
+  fi
+}
+
+cmd_pack(){
+  # parse pack args (subcommand only)
+  # defaults already set in PACK_*
+  local PRESET_ARG=""
+  local CONFIG_ARG=""
+  local NO_CONFIG=0
+
+  # cli overrides trackers
+  local OV_IN=0 OV_OUT=0 OV_PRESET=0 OV_MAX=0 OV_MAXW=0 OV_MAXH=0 OV_KB=0 OV_FMT=0 OV_PAR=0 OV_STRICT=0 OV_REPORT=0 OV_OPEN=0 OV_DRY=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --in) OV_IN=1; PACK_IN="$2"; shift 2;;
+      --out) OV_OUT=1; PACK_OUT="$2"; shift 2;;
+      --preset) OV_PRESET=1; PRESET_ARG="$2"; shift 2;;
+      --config) CONFIG_ARG="$2"; shift 2;;
+      --no-config) NO_CONFIG=1; shift 1;;
+
+      --max) OV_MAX=1; PACK_MAX_W="$2"; PACK_MAX_H="$2"; shift 2;;
+      --maxw) OV_MAXW=1; PACK_MAX_W="$2"; shift 2;;
+      --maxh) OV_MAXH=1; PACK_MAX_H="$2"; shift 2;;
+      --kb) OV_KB=1; PACK_PHOTO_KB="$2"; shift 2;;
+      --format) OV_FMT=1; PACK_PHOTO_FORMAT="$2"; shift 2;;
+      --parallel) OV_PAR=1; PACK_PARALLEL="$2"; shift 2;;
+      --strict) OV_STRICT=1; PACK_STRICT=1; shift 1;;
+
+      --report) OV_REPORT=1; PACK_REPORT="$2"; shift 2;;
+      --open-report) OV_OPEN=1; PACK_OPEN_REPORT=1; shift 1;;
+      --dry-run) OV_DRY=1; PACK_DRY_RUN=1; shift 1;;
+
+      -h|--help) usage; exit 0;;
+      *) die "Unknown pack arg: $1";;
+    esac
+  done
+
+  # load config unless --no-config
+  if [ "$NO_CONFIG" != "1" ]; then
+    cf="$(resolve_config "$CONFIG_ARG")"
+    [ -n "$cf" ] && apply_config_file "$cf"
+  fi
+
+  # preset from config unless overridden by cli
+  if [ "$OV_PRESET" = "1" ]; then
+    PACK_PRESET="$PRESET_ARG"
+  fi
+
+  # load preset file if set
+  if [ -n "${PACK_PRESET:-}" ]; then
+    pf="$(resolve_preset "$PACK_PRESET")"
+    [ -n "$pf" ] || die "Preset not found: $PACK_PRESET"
+    apply_preset_file "$pf"
+  fi
+
+  # finally apply CLI overrides already applied above (they already changed PACK_*)
+  # (nothing else)
+
+  pack_engine
+}
+
+# ------------------ dispatch ------------------
+main(){
+  if [ $# -eq 0 ]; then
+    cmd_pack
+    return
+  fi
+
+  case "$1" in
+    -h|--help) usage; exit 0;;
+    -v|--version) print_version; exit 0;;
+  esac
+
+  cmd="$1"; shift 1
+  case "$cmd" in
+    pack) cmd_pack "$@";;
+    preset)
+      sub="${1:-}"; shift 1 || true
+      case "$sub" in
+        list) cmd_preset_list;;
+        show) cmd_preset_show "${1:-}";;
+        validate) cmd_preset_validate "${1:-}";;
+        *) die "preset subcommand: list|show|validate";;
+      esac
+      ;;
+    config)
+      sub="${1:-}"; shift 1 || true
+      case "$sub" in
+        init) cmd_config_init "${1:-$PROJECT_CONFIG_DEFAULT}";;
+        show) cmd_config_show;;
+        *) die "config subcommand: init|show";;
+      esac
+      ;;
+    doctor) cmd_doctor;;
+    report)
+      sub="${1:-}"; shift 1 || true
+      case "$sub" in
+        open) cmd_report_open "$@";;
+        *) die "report subcommand: open";;
+      esac
+      ;;
+    *)
+      # backward compatible: treat unknown as pack args
+      cmd_pack "$cmd" "$@"
+      ;;
+  esac
+}
+
+main "$@"

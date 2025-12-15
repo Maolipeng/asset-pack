@@ -1,0 +1,19 @@
+{
+    "preset": "poster-700x1200",
+    "maxWidth": 700,
+    "maxHeight": 1200,
+    "parallel": 4,
+    "stripMeta": true,
+    "convertHeic": true,
+    "photo": {
+        "format": "jpg",
+        "targetKB": 300
+    },
+    "png": {
+        "policy": "keep",
+        "colorThreshold": 256,
+        "maxKB": null
+    },
+    "strict": false,
+    "report": "all"
+}

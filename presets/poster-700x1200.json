@@ -1,0 +1,39 @@
+{
+    "schemaVersion": 1,
+    "id": "poster-700x1200",
+    "name": "海报投放 700×1200",
+    "description": "信息流/活动海报：700×1200，照片<=300KB",
+    "defaults": {
+        "maxWidth": 700,
+        "maxHeight": 1200,
+        "parallel": 4,
+        "stripMeta": true,
+        "convertHeic": true
+    },
+    "photo": {
+        "format": "jpg",
+        "targetKB": 300,
+        "quality": {
+            "min": 45,
+            "max": 85,
+            "tries": 7
+        },
+        "jpeg": {
+            "sampling": "4:2:0"
+        }
+    },
+    "png": {
+        "policy": "keep",
+        "colorThreshold": 256,
+        "maxKB": null,
+        "fallbackFormat": "webp"
+    },
+    "report": {
+        "formats": [
+            "csv",
+            "json",
+            "html"
+        ],
+        "name": "report"
+    }
+}

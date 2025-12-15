@@ -1,0 +1,36 @@
+{
+    "schemaVersion": 1,
+    "id": "wechat",
+    "name": "微信投放",
+    "description": "最大边 1920，照片<=500KB（兼容优先）",
+    "defaults": {
+        "maxWidth": 1920,
+        "maxHeight": 1920,
+        "parallel": 4,
+        "stripMeta": true,
+        "convertHeic": true
+    },
+    "photo": {
+        "format": "jpg",
+        "targetKB": 500,
+        "quality": {
+            "min": 55,
+            "max": 88,
+            "tries": 7
+        }
+    },
+    "png": {
+        "policy": "keep",
+        "colorThreshold": 256,
+        "maxKB": null,
+        "fallbackFormat": "webp"
+    },
+    "report": {
+        "formats": [
+            "csv",
+            "json",
+            "html"
+        ],
+        "name": "report"
+    }
+}
